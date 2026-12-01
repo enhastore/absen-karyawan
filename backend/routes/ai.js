@@ -1,8 +1,15 @@
 const express = require('express');
 const router = express.Router();
-const { dbHelper } = require('../config/database');
+const { supabase } = require('../config/database');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const aiTelegramService = require('../services/aiTelegramService');
+
+async function getSettingsMap() {
+  const { data } = await supabase.from('settings').select('key, value');
+  const map = {};
+  (data || []).forEach(r => { map[r.key] = r.value; });
+  return map;
+}
 
 // Mask sensitive keys for security (100% hidden when saved)
 function maskKey(key) {
@@ -11,9 +18,9 @@ function maskKey(key) {
 }
 
 // GET /api/ai/config - Get all AI & Telegram configurations
-router.get('/config', authenticateToken, requireAdmin, (req, res) => {
+router.get('/config', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const rawSettings = aiTelegramService.getSettings();
+    const rawSettings = await getSettingsMap();
 
     const config = {
       gemini_api_key_masked: maskKey(rawSettings.gemini_api_key),
@@ -57,16 +64,12 @@ router.put('/config', authenticateToken, requireAdmin, async (req, res) => {
       start_polling
     } = req.body;
 
-    const currentSettings = aiTelegramService.getSettings();
+    const currentSettings = await getSettingsMap();
 
     // Helper to upsert setting
+    const pendingSettings = [];
     const setSetting = (k, v) => {
-      const existing = dbHelper.prepare('SELECT key FROM settings WHERE key = ?').get(k);
-      if (existing) {
-        dbHelper.prepare('UPDATE settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?').run(String(v), k);
-      } else {
-        dbHelper.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(k, String(v));
-      }
+      pendingSettings.push({ key: k, value: String(v), updated_at: new Date().toISOString() });
     };
 
     // Update Gemini
@@ -103,6 +106,10 @@ router.put('/config', authenticateToken, requireAdmin, async (req, res) => {
     if (ai_daily_report !== undefined) setSetting('ai_daily_report', ai_daily_report ? '1' : '0');
     if (ai_daily_report_time !== undefined) setSetting('ai_daily_report_time', ai_daily_report_time);
 
+    if (pendingSettings.length > 0) {
+      await supabase.from('settings').upsert(pendingSettings, { onConflict: 'key' });
+    }
+
     // Handle Polling State
     if (start_polling !== undefined) {
       if (start_polling && tokenToUse) {
@@ -130,7 +137,7 @@ router.post('/test-gemini', authenticateToken, requireAdmin, async (req, res) =>
     const { key, model } = req.body;
     let apiKey = key;
     if (!apiKey || apiKey.startsWith('••••')) {
-      const settings = aiTelegramService.getSettings();
+      const settings = await getSettingsMap();
       apiKey = settings.gemini_api_key;
     }
 
@@ -186,7 +193,7 @@ router.post('/test-gemini', authenticateToken, requireAdmin, async (req, res) =>
 
     // Persist working model
     try {
-      dbHelper.prepare("INSERT OR REPLACE INTO settings (key, value, description) VALUES ('gemini_model', ?, 'Model Gemini AI')").run(workingModel);
+      await supabase.from('settings').upsert({ key: 'gemini_model', value: workingModel, description: 'Model Gemini AI' }, { onConflict: 'key' });
     } catch (_) {}
 
     res.json({ message: 'Koneksi Gemini AI Berhasil!', model: workingModel, reply: successfulReply });
@@ -201,7 +208,7 @@ router.post('/test-telegram', authenticateToken, requireAdmin, async (req, res) 
     const { token, chat_id } = req.body;
     let botToken = token;
     if (!botToken || botToken.startsWith('••••')) {
-      const settings = aiTelegramService.getSettings();
+      const settings = await getSettingsMap();
       botToken = settings.telegram_bot_token;
     }
 
@@ -269,17 +276,21 @@ router.post('/broadcast', authenticateToken, requireAdmin, async (req, res) => {
 });
 
 // GET /api/ai/employees - Get employee pairing status
-router.get('/employees', authenticateToken, requireAdmin, (req, res) => {
+router.get('/employees', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const employees = dbHelper.prepare(`
-      SELECT u.id, u.employee_id, u.name, u.email, u.position, u.phone,
-             u.telegram_chat_id, u.telegram_username, d.name as department_name,
-             CASE WHEN u.telegram_chat_id IS NOT NULL AND u.telegram_chat_id != '' THEN 1 ELSE 0 END as is_connected
-      FROM users u
-      LEFT JOIN departments d ON u.department_id = d.id
-      WHERE u.is_active = 1 AND u.role != 'admin'
-      ORDER BY u.name ASC
-    `).all();
+    const { data, error } = await supabase
+      .from('users')
+      .select('id, employee_id, name, email, position, phone, telegram_chat_id, telegram_username, departments(name)')
+      .eq('is_active', 1)
+      .neq('role', 'admin')
+      .order('name', { ascending: true });
+
+    if (error) throw error;
+    const employees = (data || []).map(u => ({
+      ...u,
+      department_name: u.departments ? u.departments.name : null,
+      is_connected: (u.telegram_chat_id && u.telegram_chat_id !== '') ? 1 : 0,
+    }));
 
     res.json({ employees });
   } catch (err) {
@@ -288,18 +299,35 @@ router.get('/employees', authenticateToken, requireAdmin, (req, res) => {
 });
 
 // PUT /api/ai/employees/:id/telegram - Pair or unpair employee manually
-router.put('/employees/:id/telegram', authenticateToken, requireAdmin, (req, res) => {
+router.put('/employees/:id/telegram', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { telegram_chat_id, telegram_username } = req.body;
 
-    const emp = dbHelper.prepare('SELECT id, name FROM users WHERE id = ?').get(id);
+    const { data: emp, error: eErr } = await supabase
+      .from('users')
+      .select('id, name')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (eErr) throw eErr;
     if (!emp) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
 
-    dbHelper.prepare('UPDATE users SET telegram_chat_id = ?, telegram_username = ? WHERE id = ?')
-      .run(telegram_chat_id || null, telegram_username || null, id);
+    const { error: uErr } = await supabase
+      .from('users')
+      .update({ telegram_chat_id: telegram_chat_id || null, telegram_username: telegram_username || null })
+      .eq('id', id);
 
-    aiTelegramService.logActivity('pairing', id, emp.name, `Admin mengubah data Telegram karyawan (${telegram_chat_id || 'Terputus'}).`);
+    if (uErr) throw uErr;
+
+    await supabase.from('bot_logs').insert({
+      platform: 'telegram',
+      action: 'pairing',
+      type: 'pairing',
+      target_user_id: parseInt(id, 10),
+      target_name: emp.name,
+      message: `Admin mengubah data Telegram karyawan (${telegram_chat_id || 'Terputus'}).`,
+    });
 
     res.json({ message: `Data Telegram karyawan "${emp.name}" berhasil diperbarui.` });
   } catch (err) {
@@ -308,15 +336,16 @@ router.put('/employees/:id/telegram', authenticateToken, requireAdmin, (req, res
 });
 
 // GET /api/ai/logs - Get recent bot logs
-router.get('/logs', authenticateToken, requireAdmin, (req, res) => {
+router.get('/logs', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const logs = dbHelper.prepare(`
-      SELECT * FROM bot_logs
-      ORDER BY created_at DESC
-      LIMIT 40
-    `).all();
+    const { data: logs, error } = await supabase
+      .from('bot_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(40);
 
-    res.json({ logs });
+    if (error) throw error;
+    res.json({ logs: logs || [] });
   } catch (err) {
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
@@ -326,7 +355,13 @@ router.get('/logs', authenticateToken, requireAdmin, (req, res) => {
 router.post('/simulate-message', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { user_id, message_text } = req.body;
-    const user = dbHelper.prepare('SELECT * FROM users WHERE id = ?').get(user_id);
+    const { data: user, error: uErr } = await supabase
+      .from('users')
+      .select('*')
+      .eq('id', user_id)
+      .maybeSingle();
+
+    if (uErr) throw uErr;
     if (!user) return res.status(404).json({ error: 'Karyawan tidak ditemukan.' });
 
     // Mock incoming Telegram message

@@ -16,7 +16,7 @@ const adminPath = fs.existsSync(path.join(__dirname, 'admin'))
   ? path.join(__dirname, 'admin')
   : path.join(__dirname, '..', 'admin');
 
-// Ensure database is initialized and seeded before handling requests
+// Ensure database is initialized and seeded before handling API requests
 let dbReadyPromise = null;
 function ensureDbReady() {
   if (!dbReadyPromise) {
@@ -25,15 +25,15 @@ function ensureDbReady() {
       await seed();
     })().catch(err => {
       console.error('ensureDbReady error:', err);
-      dbReadyPromise = null; // retry on next request if failed
+      dbReadyPromise = null;
     });
   }
   return dbReadyPromise;
 }
 
-// Middleware
+// Middleware: avoid blocking /api/health if already warming up, run ensureDbReady on /api/*
 app.use(async (req, res, next) => {
-  if (req.path.startsWith('/api')) {
+  if (req.path.startsWith('/api') && req.path !== '/api/health') {
     await ensureDbReady();
   }
   next();
@@ -118,7 +118,7 @@ async function start() {
     if (!process.env.VERCEL) {
       try {
         const aiTelegramService = require('./services/aiTelegramService');
-        const s = aiTelegramService.getSettings();
+        const s = await aiTelegramService.getSettings();
         if (s.telegram_bot_token && (s.telegram_polling_active === 'true' || s.telegram_polling_active === '1')) {
           aiTelegramService.startPolling();
         }

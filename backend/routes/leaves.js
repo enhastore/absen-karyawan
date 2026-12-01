@@ -1,75 +1,148 @@
 const express = require('express');
 const router = express.Router();
-const { dbHelper } = require('../config/database');
+const { supabase } = require('../config/database');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 
-router.get('/', authenticateToken, (req, res) => {
+router.get('/', authenticateToken, async (req, res) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
-    let conditions = ['1=1'];
-    const params = [];
+    const offset = (parseInt(page) - 1) * parseInt(limit);
 
-    if (req.user.role !== 'admin') { conditions.push('lr.user_id = ?'); params.push(req.user.id); }
-    if (status) { conditions.push('lr.status = ?'); params.push(status); }
+    let q = supabase.from('leave_requests').select('*');
+    if (req.user.role !== 'admin') q = q.eq('user_id', req.user.id);
+    if (status) q = q.eq('status', status);
 
-    const where = conditions.join(' AND ');
-    const leaves = dbHelper.prepare(`
-      SELECT lr.*, u.name as user_name, u.employee_id, u.position, d.name as department_name, u2.name as approver_name
-      FROM leave_requests lr JOIN users u ON lr.user_id = u.id
-      LEFT JOIN departments d ON u.department_id = d.id LEFT JOIN users u2 ON lr.approved_by = u2.id
-      WHERE ${where} ORDER BY lr.created_at DESC LIMIT ? OFFSET ?
-    `).all(...params, parseInt(limit), (parseInt(page) - 1) * parseInt(limit));
-    res.json({ leaves });
-  } catch (err) { res.status(500).json({ error: 'Terjadi kesalahan server.' }); }
-});
+    const [leaveRes, userRes, deptRes] = await Promise.all([
+      q.order('created_at', { ascending: false }).range(offset, offset + parseInt(limit) - 1),
+      supabase.from('users').select('id, name, employee_id, position, department_id'),
+      supabase.from('departments').select('id, name'),
+    ]);
 
-router.post('/', authenticateToken, (req, res) => {
-  try {
-    const { start_date, end_date, type, reason } = req.body;
-    if (!start_date || !end_date || !type) return res.status(400).json({ error: 'Tanggal dan tipe izin wajib diisi.' });
+    if (leaveRes.error) throw leaveRes.error;
 
-    dbHelper.prepare('INSERT INTO leave_requests (user_id, start_date, end_date, type, reason) VALUES (?,?,?,?,?)')
-      .run(req.user.id, start_date, end_date, type, reason || null);
+    const userMap = {};
+    (userRes.data || []).forEach(u => { userMap[u.id] = u; });
+    const deptMap = {};
+    (deptRes.data || []).forEach(d => { deptMap[d.id] = d.name; });
 
-    const admins = dbHelper.prepare("SELECT id FROM users WHERE role = 'admin' AND is_active = 1").all();
-    admins.forEach(admin => {
-      dbHelper.prepare("INSERT INTO notifications (user_id, title, message, type) VALUES (?,?,?,'info')")
-        .run(admin.id, 'Pengajuan Izin Baru', `${req.user.name} mengajukan ${type}`);
+    const leaves = (leaveRes.data || []).map(lr => {
+      const u = userMap[lr.user_id] || {};
+      const approverId = lr.approved_by || lr.reviewed_by;
+      const approver = approverId ? userMap[approverId] : null;
+      return {
+        ...lr,
+        user_name: u.name || 'Karyawan',
+        employee_id: u.employee_id || '-',
+        position: u.position || '-',
+        department_name: u.department_id ? (deptMap[u.department_id] || '-') : '-',
+        approver_name: approver ? approver.name : null,
+      };
     });
 
-    res.status(201).json({ message: 'Pengajuan izin berhasil dikirim.' });
-  } catch (err) { res.status(500).json({ error: 'Terjadi kesalahan server.' }); }
+    res.json({ leaves });
+  } catch (err) {
+    console.error('Get leaves error:', err);
+    res.status(500).json({ error: 'Terjadi kesalahan server.' });
+  }
 });
 
-router.put('/:id/approve', authenticateToken, requireAdmin, (req, res) => {
+router.post('/', authenticateToken, async (req, res) => {
+  try {
+    const { start_date, end_date, type, reason } = req.body;
+    if (!start_date || !end_date || !type) {
+      return res.status(400).json({ error: 'Tanggal dan tipe izin wajib diisi.' });
+    }
+
+    const { error: insErr } = await supabase.from('leave_requests').insert({
+      user_id: req.user.id,
+      start_date,
+      end_date,
+      type,
+      reason: reason || '-',
+    });
+    if (insErr) throw insErr;
+
+    const { data: admins } = await supabase
+      .from('users')
+      .select('id')
+      .eq('role', 'admin')
+      .eq('is_active', 1);
+
+    if (admins && admins.length > 0) {
+      await supabase.from('notifications').insert(
+        admins.map(admin => ({
+          user_id: admin.id,
+          title: 'Pengajuan Izin Baru',
+          message: `${req.user.name} mengajukan ${type}`,
+          type: 'info',
+        }))
+      );
+    }
+
+    res.status(201).json({ message: 'Pengajuan izin berhasil dikirim.' });
+  } catch (err) {
+    console.error('Create leave error:', err);
+    res.status(500).json({ error: 'Terjadi kesalahan server.' });
+  }
+});
+
+router.put('/:id/approve', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { status } = req.body;
-    if (!['approved', 'rejected'].includes(status)) return res.status(400).json({ error: 'Status harus approved atau rejected.' });
+    if (!['approved', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Status harus approved atau rejected.' });
+    }
 
-    const leave = dbHelper.prepare('SELECT * FROM leave_requests WHERE id = ?').get(req.params.id);
+    const { data: leave, error: lErr } = await supabase
+      .from('leave_requests')
+      .select('*')
+      .eq('id', req.params.id)
+      .maybeSingle();
+
+    if (lErr) throw lErr;
     if (!leave) return res.status(404).json({ error: 'Pengajuan tidak ditemukan.' });
 
-    dbHelper.prepare('UPDATE leave_requests SET status=?, approved_by=?, approved_at=CURRENT_TIMESTAMP WHERE id=?').run(status, req.user.id, req.params.id);
+    const nowIso = new Date().toISOString();
+    const { error: updErr } = await supabase
+      .from('leave_requests')
+      .update({
+        status,
+        approved_by: req.user.id,
+        approved_at: nowIso,
+        reviewed_by: req.user.id,
+        reviewed_at: nowIso,
+      })
+      .eq('id', req.params.id);
+
+    if (updErr) throw updErr;
 
     if (status === 'approved') {
       const start = new Date(leave.start_date);
       const end = new Date(leave.end_date);
+      const leaveDates = [];
       for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-        const dateStr = d.toISOString().split('T')[0];
-        try {
-          dbHelper.prepare("INSERT INTO attendance (user_id, date, status, notes) VALUES (?,?,'leave',?)").run(leave.user_id, dateStr, `${leave.type}: ${leave.reason || '-'}`);
-        } catch(e) {}
+        leaveDates.push({
+          user_id: leave.user_id,
+          date: d.toISOString().split('T')[0],
+          status: 'leave',
+          notes: `${leave.type}: ${leave.reason || '-'}`,
+        });
+      }
+      if (leaveDates.length > 0) {
+        await supabase.from('attendance').upsert(leaveDates, { onConflict: 'user_id,date' });
       }
     }
 
-    dbHelper.prepare("INSERT INTO notifications (user_id, title, message, type) VALUES (?,?,?,?)")
-      .run(leave.user_id, `Izin ${status === 'approved' ? 'Disetujui' : 'Ditolak'}`,
-           `Pengajuan ${leave.type} Anda telah ${status === 'approved' ? 'disetujui' : 'ditolak'}.`,
-           status === 'approved' ? 'success' : 'warning');
+    await supabase.from('notifications').insert({
+      user_id: leave.user_id,
+      title: `Izin ${status === 'approved' ? 'Disetujui' : 'Ditolak'}`,
+      message: `Pengajuan ${leave.type} Anda telah ${status === 'approved' ? 'disetujui' : 'ditolak'}.`,
+      type: status === 'approved' ? 'success' : 'warning',
+    });
 
     res.json({ message: `Pengajuan izin berhasil ${status === 'approved' ? 'disetujui' : 'ditolak'}.` });
   } catch (err) {
-    console.error(err);
+    console.error('Approve leave error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });

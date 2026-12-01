@@ -1,38 +1,33 @@
 const express = require('express');
 const router = express.Router();
-const { dbHelper, saveDatabaseAsync } = require('../config/database');
+const { supabase } = require('../config/database');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const upload = require('../middleware/upload');
-const { getWIB, getWIBDate, getWIBTime } = require('../config/timezone');
-const { supabase } = require('../config/supabase');
+const { getWIB, getWIBDate } = require('../config/timezone');
 
-function unpackSupabaseAttendance(row) {
-  if (!row) return row;
-  let accounts_created = row.accounts_created || 0;
-  let work_report = row.work_report || null;
-  let daily_earnings = row.daily_earnings || 0;
-  let rate_per_account = row.rate_per_account || 500;
-  let notes = row.notes;
+/** Returns YYYY-MM-DD for yesterday in WIB relative to a given YYYY-MM-DD date string. */
+function getPreviousDateStr(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d - 1));
+  return dt.toISOString().split('T')[0];
+}
 
-  if (notes && typeof notes === 'string' && notes.startsWith('{"accounts_created":')) {
-    try {
-      const parsed = JSON.parse(notes);
-      accounts_created = parsed.accounts_created !== undefined ? parsed.accounts_created : accounts_created;
-      work_report = parsed.work_report !== undefined ? parsed.work_report : work_report;
-      daily_earnings = parsed.daily_earnings !== undefined ? parsed.daily_earnings : daily_earnings;
-      rate_per_account = parsed.rate_per_account !== undefined ? parsed.rate_per_account : rate_per_account;
-      notes = parsed.user_notes !== undefined ? parsed.user_notes : null;
-    } catch (e) {}
-  }
+/** Calculate hours worked between HH:MM strings, handling midnight rollover. */
+function calcWorkHours(clockIn, clockOut) {
+  if (!clockIn || !clockOut) return 0;
+  const [inH, inM] = clockIn.split(':').map(Number);
+  const [outH, outM] = clockOut.split(':').map(Number);
+  let diffMinutes = (outH * 60 + outM) - (inH * 60 + inM);
+  if (diffMinutes < 0) diffMinutes += 24 * 60;
+  return Math.max(0, Math.round((diffMinutes / 60) * 100) / 100);
+}
 
-  return {
-    ...row,
-    accounts_created,
-    work_report,
-    daily_earnings,
-    rate_per_account,
-    notes
-  };
+/** Load a key-value map of settings from Supabase. */
+async function getSettingsMap() {
+  const { data } = await supabase.from('settings').select('key, value');
+  const map = {};
+  (data || []).forEach(r => { map[r.key] = r.value; });
+  return map;
 }
 
 // POST /api/attendance/clock-in (Instant, GPS removed)
@@ -43,17 +38,13 @@ router.post('/clock-in', authenticateToken, upload.single('photo'), async (req, 
     const today = (req.body.client_date && /^\d{4}-\d{2}-\d{2}$/.test(req.body.client_date)) ? req.body.client_date : wib.date;
     const currentTime = (req.body.client_time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.client_time)) ? req.body.client_time : wib.time;
 
-    let existing = dbHelper.prepare('SELECT * FROM attendance WHERE user_id = ? AND date = ?').get(userId, today);
-    if (!existing && supabase) {
-      try {
-        const { data: sRow } = await supabase.from('attendance')
-          .select('*')
-          .eq('user_id', userId)
-          .eq('date', today)
-          .maybeSingle();
-        if (sRow) existing = sRow;
-      } catch (e) {}
-    }
+    const [{ data: existing, error: exErr }, settings, { data: userRow }] = await Promise.all([
+      supabase.from('attendance').select('*').eq('user_id', userId).eq('date', today).maybeSingle(),
+      getSettingsMap(),
+      supabase.from('users').select('rate_per_account').eq('id', userId).maybeSingle(),
+    ]);
+
+    if (exErr) throw exErr;
     if (existing && existing.clock_in) {
       return res.status(400).json({ error: 'Anda sudah mencatat kehadiran masuk hari ini.' });
     }
@@ -61,46 +52,36 @@ router.post('/clock-in', authenticateToken, upload.single('photo'), async (req, 
     const { notes } = req.body;
     const photo = req.file ? `/uploads/attendance/${req.file.filename}` : null;
 
-    const workStart = dbHelper.prepare("SELECT value FROM settings WHERE key = 'work_start'").get();
-    const tolerance = dbHelper.prepare("SELECT value FROM settings WHERE key = 'late_tolerance'").get();
-    const startTime = workStart ? workStart.value : '08:00';
-    const toleranceMin = tolerance ? parseInt(tolerance.value) : 15;
+    const startTime = settings.work_start || '08:00';
+    const toleranceMin = settings.late_tolerance ? parseInt(settings.late_tolerance, 10) : 15;
 
     let status = 'present';
     const [startH, startM] = startTime.split(':').map(Number);
     const [curH, curM] = currentTime.split(':').map(Number);
     if (curH * 60 + curM > startH * 60 + startM + toleranceMin) status = 'late';
 
-    if (existing) {
-      dbHelper.prepare('UPDATE attendance SET clock_in=?, clock_in_photo=?, status=?, notes=? WHERE id=?')
-        .run(currentTime, photo, status, notes || null, existing.id);
-    } else {
-      dbHelper.prepare('INSERT INTO attendance (user_id, date, clock_in, clock_in_photo, status, notes) VALUES (?,?,?,?,?,?)')
-        .run(userId, today, currentTime, photo, status, notes || null);
-    }
+    const payload = {
+      user_id: userId,
+      date: today,
+      clock_in: currentTime,
+      clock_in_photo: photo,
+      status,
+      rate_per_account: (userRow && userRow.rate_per_account) ? parseInt(userRow.rate_per_account, 10) : 500,
+      notes: notes || null,
+    };
 
-    // Persist to Supabase cloud storage & table
-    if (typeof saveDatabaseAsync === 'function') {
-      await saveDatabaseAsync();
-    }
-    if (supabase) {
-      try {
-        await supabase.from('attendance').upsert({
-          user_id: userId,
-          date: today,
-          clock_in: currentTime,
-          status: status,
-          notes: notes || null
-        }, { onConflict: 'user_id,date' });
-      } catch (e) {}
-    }
+    const { error: saveErr } = existing
+      ? await supabase.from('attendance').update(payload).eq('id', existing.id)
+      : await supabase.from('attendance').insert(payload);
+
+    if (saveErr) throw saveErr;
 
     res.json({
       message: `Presensi masuk berhasil! Status: ${status === 'late' ? 'Terlambat' : 'Tepat Waktu'} (${currentTime} WIB)`,
       data: { time: currentTime, status, date: today },
     });
   } catch (err) {
-    console.error(err);
+    console.error('Clock-in error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server saat mencatat kehadiran.' });
   }
 });
@@ -111,60 +92,40 @@ router.post('/clock-out', authenticateToken, upload.single('photo'), async (req,
     const userId = req.user.id;
     const wib = getWIB();
     const today = (req.body.client_date && /^\d{4}-\d{2}-\d{2}$/.test(req.body.client_date)) ? req.body.client_date : wib.date;
+    const yesterday = getPreviousDateStr(today);
     const currentTime = (req.body.client_time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.client_time)) ? req.body.client_time : wib.time;
 
-    let existing = dbHelper.prepare('SELECT * FROM attendance WHERE user_id = ? AND date = ?').get(userId, today);
-    if (!existing && supabase) {
-      try {
-        const { data: sRow } = await supabase.from('attendance')
-          .select('*')
-          .eq('user_id', userId)
-          .eq('date', today)
-          .maybeSingle();
-        if (sRow) {
-          try {
-            dbHelper.prepare('INSERT OR IGNORE INTO attendance (user_id, date, clock_in, status, notes) VALUES (?, ?, ?, ?, ?)')
-              .run(userId, today, sRow.clock_in, sRow.status, sRow.notes);
-            existing = dbHelper.prepare('SELECT * FROM attendance WHERE user_id = ? AND date = ?').get(userId, today);
-          } catch (e) {}
-          if (!existing) existing = sRow;
-        }
-      } catch (e) {}
-    }
+    const [{ data: todayRow, error: tErr }, settings, { data: user }] = await Promise.all([
+      supabase.from('attendance').select('*').eq('user_id', userId).eq('date', today).maybeSingle(),
+      getSettingsMap(),
+      supabase.from('users').select('name, salary_system, rate_per_account, base_salary, daily_target, target_bonus').eq('id', userId).maybeSingle(),
+    ]);
 
+    if (tErr) throw tErr;
+
+    let existing = todayRow;
+    // Allow closing an unclosed overnight shift strictly from yesterday
     if (!existing || !existing.clock_in) {
-      let unclosed = dbHelper.prepare('SELECT * FROM attendance WHERE user_id = ? AND clock_out IS NULL ORDER BY date DESC, id DESC LIMIT 1').get(userId);
-      if (!unclosed && supabase) {
-        try {
-          const { data: sUnclosed } = await supabase.from('attendance')
-            .select('*')
-            .eq('user_id', userId)
-            .is('clock_out', null)
-            .order('date', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          if (sUnclosed) {
-            try {
-              dbHelper.prepare('INSERT OR IGNORE INTO attendance (user_id, date, clock_in, status, notes) VALUES (?, ?, ?, ?, ?)')
-                .run(userId, sUnclosed.date, sUnclosed.clock_in, sUnclosed.status, sUnclosed.notes);
-              unclosed = dbHelper.prepare('SELECT * FROM attendance WHERE user_id = ? AND date = ?').get(userId, sUnclosed.date);
-            } catch (e) {}
-            if (!unclosed) unclosed = sUnclosed;
-          }
-        } catch (e) {}
-      }
-
-      if (unclosed && unclosed.clock_in) {
-        existing = unclosed;
+      const { data: yesterdayRow, error: yErr } = await supabase
+        .from('attendance')
+        .select('*')
+        .eq('user_id', userId)
+        .eq('date', yesterday)
+        .is('clock_out', null)
+        .maybeSingle();
+      if (yErr) throw yErr;
+      if (yesterdayRow && yesterdayRow.clock_in) {
+        existing = yesterdayRow;
       } else {
         return res.status(400).json({ error: 'Anda belum mencatat jam masuk hari ini.' });
       }
     }
-    if (existing.clock_out) return res.status(400).json({ error: 'Anda sudah mencatat jam pulang hari ini.' });
 
-    const user = dbHelper.prepare('SELECT name, salary_system, rate_per_account, base_salary, daily_target, target_bonus FROM users WHERE id = ?').get(userId);
+    if (existing.clock_out) {
+      return res.status(400).json({ error: 'Anda sudah mencatat jam pulang hari ini.' });
+    }
+
     const ratePerAccount = (user && user.rate_per_account) ? parseInt(user.rate_per_account, 10) : 500;
-
     const { notes, work_report, accounts_created } = req.body;
     const photo = req.file ? `/uploads/attendance/${req.file.filename}` : null;
     const accountsCount = (accounts_created !== undefined && accounts_created !== null && accounts_created !== '')
@@ -174,66 +135,37 @@ router.post('/clock-out', authenticateToken, upload.single('photo'), async (req,
       ? String(work_report).trim()
       : (notes || null);
 
-    const [inH, inM] = existing.clock_in.split(':').map(Number);
-    const [outH, outM] = currentTime.split(':').map(Number);
-    let diffMinutes = (outH * 60 + outM) - (inH * 60 + inM);
-    if (diffMinutes < 0) diffMinutes += 24 * 60;
-    const workHours = Math.max(0, Math.round((diffMinutes / 60) * 100) / 100);
+    const workHours = calcWorkHours(existing.clock_in, currentTime);
 
-    const workEnd = dbHelper.prepare("SELECT value FROM settings WHERE key = 'work_end'").get();
-    const endTime = workEnd ? workEnd.value : '17:00';
+    const endTime = settings.work_end || '17:00';
+    const [outH, outM] = currentTime.split(':').map(Number);
     const [endH, endM] = endTime.split(':').map(Number);
     const overtimeHours = Math.round(Math.max(0, (outH * 60 + outM) - (endH * 60 + endM)) / 60 * 100) / 100;
 
-    // Hitung pendapatan sementara hari ini: Jumlah Akun x Tarif per Akun
     const dailyEarnings = accountsCount * ratePerAccount;
 
-    if (existing.id) {
-      dbHelper.prepare(`
-        UPDATE attendance 
-        SET clock_out=?, clock_out_photo=?, work_hours=?, overtime_hours=?, 
-            accounts_created=?, rate_per_account=?, daily_earnings=?, 
-            work_report=?, notes=? 
-        WHERE id=?
-      `).run(currentTime, photo, workHours, overtimeHours, accountsCount, ratePerAccount, dailyEarnings, reportNotes, notes || existing.notes || null, existing.id);
-    } else {
-      dbHelper.prepare(`
-        INSERT OR REPLACE INTO attendance (
-          user_id, date, clock_in, clock_out, clock_out_photo, work_hours, overtime_hours,
-          accounts_created, rate_per_account, daily_earnings, work_report, notes, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(userId, existing.date || today, existing.clock_in, currentTime, photo, workHours, overtimeHours,
-             accountsCount, ratePerAccount, dailyEarnings, reportNotes, notes || existing.notes || null, existing.status || 'present');
-    }
+    const { error: updErr } = await supabase
+      .from('attendance')
+      .update({
+        clock_out: currentTime,
+        clock_out_photo: photo,
+        work_hours: workHours,
+        overtime_hours: overtimeHours,
+        accounts_created: accountsCount,
+        rate_per_account: ratePerAccount,
+        daily_earnings: dailyEarnings,
+        work_report: reportNotes,
+        notes: notes || existing.notes || null,
+      })
+      .eq('id', existing.id);
 
-    // Persist to Supabase cloud storage & table
-    if (typeof saveDatabaseAsync === 'function') {
-      await saveDatabaseAsync();
-    }
-    if (supabase) {
-      try {
-        await supabase.from('attendance').upsert({
-          user_id: userId,
-          date: today,
-          clock_in: existing.clock_in,
-          clock_out: currentTime,
-          status: existing.status,
-          work_hours: workHours,
-          overtime_hours: overtimeHours,
-          accounts_created: accountsCount,
-          rate_per_account: ratePerAccount,
-          daily_earnings: dailyEarnings,
-          work_report: reportNotes,
-          notes: notes || existing.notes || null
-        }, { onConflict: 'user_id,date' });
-      } catch (e) {}
-    }
+    if (updErr) throw updErr;
 
     res.json({
       message: `Presensi pulang & laporan (${accountsCount} akun) berhasil dicatat! Pendapatan sementara hari ini: Rp${dailyEarnings.toLocaleString('id-ID')}`,
       data: {
         employee_name: user ? user.name : req.user.name,
-        date: today,
+        date: existing.date,
         clock_in: existing.clock_in,
         clock_out: currentTime,
         work_hours: workHours,
@@ -241,11 +173,11 @@ router.post('/clock-out', authenticateToken, upload.single('photo'), async (req,
         accounts_created: accountsCount,
         rate_per_account: ratePerAccount,
         daily_earnings: dailyEarnings,
-        work_report: reportNotes
+        work_report: reportNotes,
       },
     });
   } catch (err) {
-    console.error(err);
+    console.error('Clock-out error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server saat mencatat jam pulang.' });
   }
 });
@@ -254,79 +186,46 @@ router.post('/clock-out', authenticateToken, upload.single('photo'), async (req,
 router.get('/today', authenticateToken, async (req, res) => {
   try {
     const today = req.query.date || getWIBDate();
-    let attendance = null;
+    const yesterday = getPreviousDateStr(today);
 
-    if (supabase) {
-      try {
-        const { data: sRow } = await supabase.from('attendance')
-          .select('*')
-          .eq('user_id', req.user.id)
-          .eq('date', today)
-          .maybeSingle();
-        if (sRow) {
-          const user = dbHelper.prepare('SELECT rate_per_account, daily_target, salary_system, name FROM users WHERE id = ?').get(req.user.id);
-          const unpacked = unpackSupabaseAttendance(sRow);
-          attendance = {
-            ...unpacked,
-            default_rate: user?.rate_per_account || 500,
-            daily_target: user?.daily_target || 0,
-            salary_system: user?.salary_system || 'per_account',
-            user_name: user?.name || req.user.name
-          };
-        }
-      } catch (e) {}
+    const [{ data: user }, { data: todayRow }, { data: adminNotes }] = await Promise.all([
+      supabase.from('users').select('name, rate_per_account, daily_target, salary_system').eq('id', req.user.id).maybeSingle(),
+      supabase.from('attendance').select('*').eq('user_id', req.user.id).eq('date', today).maybeSingle(),
+      supabase.from('employee_notes').select('id, note, category, author_name, created_at').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(5),
+    ]);
+
+    let activeRow = todayRow;
+    if (!activeRow) {
+      const { data: yesterdayRow } = await supabase
+        .from('attendance')
+        .select('*')
+        .eq('user_id', req.user.id)
+        .eq('date', yesterday)
+        .is('clock_out', null)
+        .maybeSingle();
+      if (yesterdayRow) activeRow = yesterdayRow;
     }
 
-    if (!attendance) {
-      attendance = dbHelper.prepare(`
-        SELECT a.*, u.rate_per_account as default_rate, u.daily_target, u.salary_system, u.name as user_name
-        FROM attendance a
-        JOIN users u ON a.user_id = u.id
-        WHERE a.user_id = ? AND a.date = ?
-      `).get(req.user.id, today);
-    }
+    const userRate = (user && user.rate_per_account) ? user.rate_per_account : 500;
+    const userName = (user && user.name) ? user.name : req.user.name;
 
-    // If no attendance today, check if there is an unclosed session from prior date
-    if (!attendance) {
-      const ongoing = dbHelper.prepare(`
-        SELECT a.*, u.rate_per_account as default_rate, u.daily_target, u.salary_system, u.name as user_name
-        FROM attendance a
-        JOIN users u ON a.user_id = u.id
-        WHERE a.user_id = ? AND a.clock_out IS NULL
-        ORDER BY a.date DESC, a.id DESC LIMIT 1
-      `).get(req.user.id);
-      if (ongoing) attendance = ongoing;
-    }
-
-    // If no attendance yet, also get user's default rate
-    let userRate = 500;
-    let userName = req.user.name;
-    const user = dbHelper.prepare('SELECT name, rate_per_account, daily_target, salary_system FROM users WHERE id = ?').get(req.user.id);
-    if (user) {
-      userRate = user.rate_per_account || 500;
-      userName = user.name;
-    }
-
-    // Ambil catatan khusus/memo terbaru dari admin untuk karyawan ini
-    let adminNotes = [];
-    try {
-      adminNotes = dbHelper.prepare(`
-        SELECT id, note, category, author_name, created_at
-        FROM employee_notes
-        WHERE user_id = ?
-        ORDER BY created_at DESC
-        LIMIT 5
-      `).all(req.user.id);
-    } catch (e) {}
+    const attendance = activeRow ? {
+      ...activeRow,
+      default_rate: userRate,
+      daily_target: user?.daily_target || 0,
+      salary_system: user?.salary_system || 'per_account',
+      user_name: userName,
+    } : null;
 
     res.json({
-      attendance: attendance || null,
+      attendance,
       user_rate: userRate,
       user_name: userName,
       user_target: user ? user.daily_target : 0,
-      admin_notes: adminNotes
+      admin_notes: adminNotes || [],
     });
   } catch (err) {
+    console.error('Get today error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
@@ -336,29 +235,21 @@ router.get('/history', authenticateToken, async (req, res) => {
   try {
     const { month, year, page = 1, limit = 31 } = req.query;
 
-    if (supabase) {
-      try {
-        let q = supabase.from('attendance').select('*').eq('user_id', req.user.id);
-        if (month && year) {
-          const prefix = `${year}-${String(month).padStart(2, '0')}`;
-          q = q.gte('date', `${prefix}-01`).lte('date', `${prefix}-31`);
-        }
-        const { data: sData } = await q.order('date', { ascending: false });
-        if (sData && sData.length > 0) {
-          const offset = (parseInt(page) - 1) * parseInt(limit);
-          const paginated = sData.slice(offset, offset + parseInt(limit)).map(unpackSupabaseAttendance);
-          return res.json({ attendance: paginated });
-        }
-      } catch (e) {}
+    let q = supabase.from('attendance').select('*').eq('user_id', req.user.id);
+    if (month && year) {
+      const prefix = `${year}-${String(month).padStart(2, '0')}`;
+      q = q.gte('date', `${prefix}-01`).lte('date', `${prefix}-31`);
     }
 
-    let query = 'SELECT * FROM attendance WHERE user_id = ?';
-    const params = [req.user.id];
-    if (month && year) { query += " AND date LIKE ?"; params.push(`${year}-${String(month).padStart(2, '0')}%`); }
-    query += ' ORDER BY date DESC LIMIT ? OFFSET ?';
-    params.push(parseInt(limit), (parseInt(page) - 1) * parseInt(limit));
-    res.json({ attendance: dbHelper.prepare(query).all(...params) });
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const { data, error } = await q
+      .order('date', { ascending: false })
+      .range(offset, offset + parseInt(limit) - 1);
+
+    if (error) throw error;
+    res.json({ attendance: data || [] });
   } catch (err) {
+    console.error('Get history error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
@@ -368,76 +259,55 @@ router.get('/all', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { date, department, status, search, page = 1, limit = 100 } = req.query;
 
-    if (supabase) {
-      try {
-        let q = supabase.from('attendance').select('*');
-        if (date) q = q.eq('date', date);
-        if (status) q = q.eq('status', status);
-        const { data: sData } = await q.order('date', { ascending: false }).order('clock_in', { ascending: false });
-        if (sData && sData.length > 0) {
-          const empList = dbHelper.prepare(`
-            SELECT u.id, u.employee_id, u.name, u.avatar, d.name as department_name, u.department_id
-            FROM users u
-            LEFT JOIN departments d ON u.department_id = d.id
-          `).all();
-          const empMap = {};
-          empList.forEach(e => { empMap[e.id] = e; });
+    let q = supabase.from('attendance').select('*');
+    if (date) q = q.eq('date', date);
+    if (status) q = q.eq('status', status);
 
-          let filtered = sData.map(row => {
-            const a = unpackSupabaseAttendance(row);
-            const e = empMap[a.user_id] || {};
-            return {
-              ...a,
-              name: e.name || 'Karyawan',
-              employee_id: e.employee_id || '-',
-              avatar: e.avatar || null,
-              department_name: e.department_name || '-',
-              department_id: e.department_id
-            };
-          });
+    const [attRes, empRes] = await Promise.all([
+      q.order('date', { ascending: false }).order('clock_in', { ascending: false }),
+      supabase.from('users').select('id, employee_id, name, avatar, department_id, departments(name)'),
+    ]);
 
-          if (department) filtered = filtered.filter(f => String(f.department_id) === String(department));
-          if (search) {
-            const sLower = search.toLowerCase();
-            filtered = filtered.filter(f => (f.name && f.name.toLowerCase().includes(sLower)) || (f.employee_id && f.employee_id.toLowerCase().includes(sLower)));
-          }
+    if (attRes.error) throw attRes.error;
 
-          const offset = (parseInt(page) - 1) * parseInt(limit);
-          const paginated = filtered.slice(offset, offset + parseInt(limit));
-          return res.json({ attendance: paginated, pagination: { page: parseInt(page), limit: parseInt(limit), total: filtered.length, pages: Math.ceil(filtered.length / limit) } });
-        }
-      } catch (e) {}
-    }
+    const empMap = {};
+    (empRes.data || []).forEach(e => { empMap[e.id] = e; });
 
-    let conditions = ['1=1'];
-    const params = [];
+    let filtered = (attRes.data || []).map(a => {
+      const e = empMap[a.user_id] || {};
+      return {
+        ...a,
+        name: e.name || 'Karyawan',
+        employee_id: e.employee_id || '-',
+        avatar: e.avatar || null,
+        department_name: e.departments ? e.departments.name : '-',
+        department_id: e.department_id,
+      };
+    });
 
-    if (date) { conditions.push('a.date = ?'); params.push(date); }
-    if (department) { conditions.push('u.department_id = ?'); params.push(department); }
-    if (status) { conditions.push('a.status = ?'); params.push(status); }
+    if (department) filtered = filtered.filter(f => String(f.department_id) === String(department));
     if (search) {
-      conditions.push('(u.name LIKE ? OR u.employee_id LIKE ?)');
-      params.push(`%${search}%`, `%${search}%`);
+      const sLower = search.toLowerCase();
+      filtered = filtered.filter(f =>
+        (f.name && f.name.toLowerCase().includes(sLower)) ||
+        (f.employee_id && f.employee_id.toLowerCase().includes(sLower))
+      );
     }
 
-    const where = conditions.join(' AND ');
-    const total = dbHelper.prepare(`
-      SELECT COUNT(*) as total FROM attendance a
-      JOIN users u ON a.user_id = u.id WHERE ${where}
-    `).get(...params).total;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const paginated = filtered.slice(offset, offset + parseInt(limit));
 
-    const offset = (page - 1) * limit;
-    const attendance = dbHelper.prepare(`
-      SELECT a.*, u.name, u.employee_id, u.avatar, d.name as department_name
-      FROM attendance a
-      JOIN users u ON a.user_id = u.id
-      LEFT JOIN departments d ON u.department_id = d.id
-      WHERE ${where} ORDER BY a.date DESC, a.clock_in DESC LIMIT ? OFFSET ?
-    `).all(...params, parseInt(limit), parseInt(offset));
-
-    res.json({ attendance, pagination: { page: parseInt(page), limit: parseInt(limit), total, pages: Math.ceil(total / limit) } });
+    res.json({
+      attendance: paginated,
+      pagination: {
+        page: parseInt(page),
+        limit: parseInt(limit),
+        total: filtered.length,
+        pages: Math.ceil(filtered.length / parseInt(limit)),
+      },
+    });
   } catch (err) {
-    console.error(err);
+    console.error('Get all attendance error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
@@ -446,39 +316,37 @@ router.get('/all', authenticateToken, requireAdmin, async (req, res) => {
 router.get('/summary', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const today = req.query.date || getWIBDate();
+    const currentMonth = today.substring(0, 7);
 
-    // Ambil seluruh karyawan aktif
-    const employees = dbHelper.prepare(`
-      SELECT u.id, u.employee_id, u.name, u.email, u.position, u.phone, u.avatar,
-             u.rate_per_account, u.salary_system, u.daily_target,
-             d.name as department_name
-      FROM users u
-      LEFT JOIN departments d ON u.department_id = d.id
-      WHERE u.role = 'employee' AND u.is_active = 1
-      ORDER BY u.name ASC
-    `).all();
+    const [empRes, todayAttRes, leaveRes, monthAttRes] = await Promise.all([
+      supabase
+        .from('users')
+        .select('id, employee_id, name, email, position, phone, avatar, rate_per_account, salary_system, daily_target, department_id, departments(name)')
+        .eq('role', 'employee')
+        .eq('is_active', 1)
+        .order('name', { ascending: true }),
+      supabase.from('attendance').select('*').eq('date', today),
+      supabase
+        .from('leave_requests')
+        .select('user_id, type, reason')
+        .eq('status', 'approved')
+        .lte('start_date', today)
+        .gte('end_date', today),
+      supabase
+        .from('attendance')
+        .select('work_hours, overtime_hours, accounts_created, daily_earnings')
+        .gte('date', `${currentMonth}-01`)
+        .lte('date', `${currentMonth}-31`)
+        .not('work_hours', 'is', null),
+    ]);
 
-    // Ambil data absensi hari ini (Utamakan dari Supabase Cloud)
-    let todayAttendances = [];
-    if (supabase) {
-      try {
-        const { data: sAtt } = await supabase.from('attendance').select('*').eq('date', today);
-        if (sAtt && sAtt.length > 0) {
-          todayAttendances = sAtt.map(unpackSupabaseAttendance);
-        }
-      } catch (e) {}
-    }
-    if (todayAttendances.length === 0) {
-      todayAttendances = dbHelper.prepare(`
-        SELECT * FROM attendance WHERE date = ?
-      `).all(today);
-    }
+    if (empRes.error) throw empRes.error;
+    if (todayAttRes.error) throw todayAttRes.error;
 
-    // Ambil data cuti/izin yang aktif hari ini
-    const todayLeaves = dbHelper.prepare(`
-      SELECT user_id, type, reason FROM leave_requests
-      WHERE date(?) >= date(start_date) AND date(?) <= date(end_date) AND status = 'approved'
-    `).all(today, today);
+    const employees = empRes.data || [];
+    const todayAttendances = todayAttRes.data || [];
+    const todayLeaves = leaveRes.data || [];
+    const monthAttendances = monthAttRes.data || [];
 
     const attMap = {};
     todayAttendances.forEach(a => { attMap[a.user_id] = a; });
@@ -496,64 +364,59 @@ router.get('/summary', authenticateToken, requireAdmin, async (req, res) => {
     let totalEarningsToday = 0;
 
     const employeeList = employees.map(emp => {
+      const deptName = emp.departments ? emp.departments.name : null;
       const att = attMap[emp.id];
       const leave = leaveMap[emp.id];
-      
-      let status = 'not_started';
-      let statusLabel = 'Belum mulai';
-      let statusColor = '#eab308'; // yellow
-      let statusDot = '🟡';
 
       if (leave) {
-        status = 'leave';
-        statusLabel = 'Izin';
-        statusColor = '#f97316'; // orange
-        statusDot = '🟠';
         leaveCount++;
         return {
           id: emp.id,
           employee_id: emp.employee_id,
           name: emp.name,
-          department_name: emp.department_name,
+          department_name: deptName,
           position: emp.position,
-          status,
-          status_label: statusLabel,
-          status_color: statusColor,
-          status_dot: statusDot,
+          status: 'leave',
+          status_label: 'Izin',
+          status_color: '#f97316',
+          status_dot: '🟠',
           clock_in: '-',
           clock_out: '-',
           work_hours: 0,
           accounts_created: 0,
           rate_per_account: emp.rate_per_account || 500,
           daily_earnings: 0,
-          work_report: leave.reason || 'Izin/Cuti disetujui'
+          work_report: leave.reason || 'Izin/Cuti disetujui',
         };
-      } else if (att) {
+      }
+
+      if (att) {
+        let status = 'not_started';
+        let statusLabel = 'Belum mulai';
+        let statusColor = '#eab308';
+        let statusDot = '🟡';
+
         if (att.status === 'absent') {
           status = 'absent';
           statusLabel = 'Tidak hadir';
-          statusColor = '#ef4444'; // red
+          statusColor = '#ef4444';
           statusDot = '🔴';
           absentCount++;
         } else if (att.clock_in && att.clock_out) {
           status = 'finished';
           statusLabel = 'Sudah selesai';
-          statusColor = '#3b82f6'; // blue
+          statusColor = '#3b82f6';
           statusDot = '🔵';
           startedCount++;
           finishedCount++;
         } else if (att.clock_in && !att.clock_out) {
           status = 'working';
           statusLabel = 'Sedang bekerja';
-          statusColor = '#22c55e'; // green
+          statusColor = '#22c55e';
           statusDot = '🟢';
           startedCount++;
           workingNowCount++;
         } else {
-          status = 'not_started';
-          statusLabel = 'Belum mulai';
-          statusColor = '#eab308';
-          statusDot = '🟡';
           notStartedCount++;
         }
 
@@ -571,7 +434,7 @@ router.get('/summary', authenticateToken, requireAdmin, async (req, res) => {
           attendance_id: att.id,
           employee_id: emp.employee_id,
           name: emp.name,
-          department_name: emp.department_name,
+          department_name: deptName,
           position: emp.position,
           status,
           status_label: statusLabel,
@@ -583,40 +446,36 @@ router.get('/summary', authenticateToken, requireAdmin, async (req, res) => {
           accounts_created: acc,
           rate_per_account: rate,
           daily_earnings: earnings,
-          work_report: att.work_report || ''
-        };
-      } else {
-        notStartedCount++;
-        return {
-          id: emp.id,
-          employee_id: emp.employee_id,
-          name: emp.name,
-          department_name: emp.department_name,
-          position: emp.position,
-          status: 'not_started',
-          status_label: 'Belum mulai',
-          status_color: '#eab308',
-          status_dot: '🟡',
-          clock_in: '-',
-          clock_out: '-',
-          work_hours: 0,
-          accounts_created: 0,
-          rate_per_account: emp.rate_per_account || 500,
-          daily_earnings: 0,
-          work_report: ''
+          work_report: att.work_report || '',
         };
       }
+
+      notStartedCount++;
+      return {
+        id: emp.id,
+        employee_id: emp.employee_id,
+        name: emp.name,
+        department_name: deptName,
+        position: emp.position,
+        status: 'not_started',
+        status_label: 'Belum mulai',
+        status_color: '#eab308',
+        status_dot: '🟡',
+        clock_in: '-',
+        clock_out: '-',
+        work_hours: 0,
+        accounts_created: 0,
+        rate_per_account: emp.rate_per_account || 500,
+        daily_earnings: 0,
+        work_report: '',
+      };
     });
 
-    const currentMonth = today.substring(0, 7);
-    const monthStats = dbHelper.prepare(`
-      SELECT
-        AVG(work_hours) as avg_work_hours,
-        SUM(overtime_hours) as total_overtime,
-        SUM(accounts_created) as total_accounts,
-        SUM(daily_earnings) as total_earnings
-      FROM attendance WHERE date LIKE ? AND work_hours IS NOT NULL
-    `).get(`${currentMonth}%`);
+    const totalWorkHours = monthAttendances.reduce((s, r) => s + (r.work_hours || 0), 0);
+    const avgWorkHours = monthAttendances.length > 0 ? Math.round((totalWorkHours / monthAttendances.length) * 10) / 10 : 0;
+    const totalOvertime = Math.round(monthAttendances.reduce((s, r) => s + (r.overtime_hours || 0), 0) * 10) / 10;
+    const totalMonthAccounts = monthAttendances.reduce((s, r) => s + (r.accounts_created || 0), 0);
+    const totalMonthEarnings = monthAttendances.reduce((s, r) => s + (r.daily_earnings || 0), 0);
 
     res.json({
       dashboard: {
@@ -640,55 +499,56 @@ router.get('/summary', authenticateToken, requireAdmin, async (req, res) => {
         total_accounts: totalAccountsToday,
       },
       this_month: {
-        avg_work_hours: monthStats?.avg_work_hours ? Math.round(monthStats.avg_work_hours * 10) / 10 : 0,
-        total_overtime: monthStats?.total_overtime ? Math.round(monthStats.total_overtime * 10) / 10 : 0,
-        total_accounts: monthStats?.total_accounts || 0,
-        total_earnings: monthStats?.total_earnings || 0,
-      }
+        avg_work_hours: avgWorkHours,
+        total_overtime: totalOvertime,
+        total_accounts: totalMonthAccounts,
+        total_earnings: totalMonthEarnings,
+      },
     });
   } catch (err) {
-    console.error(err);
+    console.error('Summary error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
 
 // GET /api/attendance/monthly-recap (Rekap Bulanan & Penggajian - Gambar 2)
-router.get('/monthly-recap', authenticateToken, requireAdmin, (req, res) => {
+router.get('/monthly-recap', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { month, user_id, department_id } = req.query;
     const targetMonth = month || getWIBDate().substring(0, 7);
 
-    let userQuery = `
-      SELECT u.id, u.employee_id, u.name, u.email, u.position, u.phone,
-             u.salary_system, u.rate_per_account, u.base_salary, u.daily_target, u.target_bonus,
-             d.name as department_name, u.department_id
-      FROM users u
-      LEFT JOIN departments d ON u.department_id = d.id
-      WHERE u.role = 'employee' AND u.is_active = 1
-    `;
-    const userParams = [];
-    if (user_id) { userQuery += ' AND u.id = ?'; userParams.push(user_id); }
-    if (department_id) { userQuery += ' AND u.department_id = ?'; userParams.push(department_id); }
-    userQuery += ' ORDER BY u.name ASC';
+    let empQ = supabase
+      .from('users')
+      .select('id, employee_id, name, email, position, phone, salary_system, rate_per_account, base_salary, daily_target, target_bonus, department_id, departments(name)')
+      .eq('role', 'employee')
+      .eq('is_active', 1)
+      .order('name', { ascending: true });
 
-    const employees = dbHelper.prepare(userQuery).all(...userParams);
+    if (user_id) empQ = empQ.eq('id', user_id);
+    if (department_id) empQ = empQ.eq('department_id', department_id);
 
-    // Ambil data absensi bulan target
-    const attendances = dbHelper.prepare(`
-      SELECT a.*, u.name, u.employee_id, u.rate_per_account as user_rate
-      FROM attendance a
-      JOIN users u ON a.user_id = u.id
-      WHERE a.date LIKE ?
-      ORDER BY a.date ASC
-    `).all(`${targetMonth}%`);
+    const [empRes, attRes, leaveRes] = await Promise.all([
+      empQ,
+      supabase
+        .from('attendance')
+        .select('*')
+        .gte('date', `${targetMonth}-01`)
+        .lte('date', `${targetMonth}-31`)
+        .order('date', { ascending: true }),
+      supabase
+        .from('leave_requests')
+        .select('*')
+        .eq('status', 'approved')
+        .or(`start_date.like.${targetMonth}%,end_date.like.${targetMonth}%`),
+    ]);
 
-    // Ambil cuti bulan target
-    const leaves = dbHelper.prepare(`
-      SELECT * FROM leave_requests
-      WHERE status = 'approved' AND (start_date LIKE ? OR end_date LIKE ?)
-    `).all(`${targetMonth}%`, `${targetMonth}%`);
+    if (empRes.error) throw empRes.error;
+    if (attRes.error) throw attRes.error;
 
-    // Kelompokkan per karyawan
+    const employees = empRes.data || [];
+    const attendances = attRes.data || [];
+    const leaves = leaveRes.data || [];
+
     const employeeRecaps = employees.map(emp => {
       const empAtt = attendances.filter(a => a.user_id === emp.id);
       const empLeaves = leaves.filter(l => l.user_id === emp.id);
@@ -725,11 +585,10 @@ router.get('/monthly-recap', authenticateToken, requireAdmin, (req, res) => {
           rate_per_account: rate,
           daily_earnings: earnings,
           payment_status: a.payment_status || 'unpaid',
-          work_report: a.work_report || ''
+          work_report: a.work_report || '',
         };
       });
 
-      // Jika ada gaji tetap atau bonus target
       let bonusEarned = 0;
       if (emp.salary_system === 'fixed_bonus' || (emp.target_bonus && emp.target_bonus > 0)) {
         if (emp.daily_target && totalAccounts >= (emp.daily_target * Math.max(1, daysPresent))) {
@@ -744,7 +603,7 @@ router.get('/monthly-recap', authenticateToken, requireAdmin, (req, res) => {
         user_id: emp.id,
         employee_id: emp.employee_id,
         name: emp.name,
-        department_name: emp.department_name || '-',
+        department_name: emp.departments ? emp.departments.name : '-',
         position: emp.position || 'Karyawan',
         phone: emp.phone || '-',
         salary_system: emp.salary_system || 'per_account',
@@ -759,11 +618,10 @@ router.get('/monthly-recap', authenticateToken, requireAdmin, (req, res) => {
         total_accounts: totalAccounts,
         total_wages: totalWages,
         payment_status: paymentStatus,
-        records
+        records,
       };
     });
 
-    // Summary Keseluruhan / Terpilih (Sesuai Format Gambar 2)
     const totalWorkingDays = new Set(attendances.map(a => a.date)).size || 25;
     const totalHadir = employeeRecaps.reduce((sum, e) => sum + e.days_present, 0);
     const totalIzin = employeeRecaps.reduce((sum, e) => sum + e.days_leave, 0);
@@ -782,35 +640,34 @@ router.get('/monthly-recap', authenticateToken, requireAdmin, (req, res) => {
         total_upah_raw: totalUpah,
         status_pembayaran: allPaid ? 'Sudah dibayar' : 'Belum dibayar',
       },
-      employees: employeeRecaps
+      employees: employeeRecaps,
     });
   } catch (err) {
-    console.error(err);
+    console.error('Monthly recap error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
 
 // PUT /api/attendance/payment-status (Tandai Lunas / Belum Dibayar)
-router.put('/payment-status', authenticateToken, requireAdmin, (req, res) => {
+router.put('/payment-status', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { user_id, month, status = 'paid' } = req.body;
     if (!month) return res.status(400).json({ error: 'Bulan wajib disertakan.' });
 
-    if (user_id) {
-      dbHelper.prepare(`
-        UPDATE attendance SET payment_status = ?
-        WHERE user_id = ? AND date LIKE ?
-      `).run(status, user_id, `${month}%`);
-    } else {
-      dbHelper.prepare(`
-        UPDATE attendance SET payment_status = ?
-        WHERE date LIKE ?
-      `).run(status, `${month}%`);
-    }
+    let q = supabase
+      .from('attendance')
+      .update({ payment_status: status })
+      .gte('date', `${month}-01`)
+      .lte('date', `${month}-31`);
+
+    if (user_id) q = q.eq('user_id', user_id);
+
+    const { error } = await q;
+    if (error) throw error;
 
     res.json({ message: `Status pembayaran bulan ${month} berhasil diperbarui menjadi "${status}".` });
   } catch (err) {
-    console.error(err);
+    console.error('Payment status error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
@@ -819,12 +676,18 @@ router.put('/payment-status', authenticateToken, requireAdmin, (req, res) => {
 router.put('/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const attId = req.params.id;
-    const existing = dbHelper.prepare('SELECT * FROM attendance WHERE id = ?').get(attId);
+    const { data: existing, error: fetchErr } = await supabase
+      .from('attendance')
+      .select('*')
+      .eq('id', attId)
+      .maybeSingle();
+
+    if (fetchErr) throw fetchErr;
     if (!existing) return res.status(404).json({ error: 'Data absensi tidak ditemukan.' });
 
     const {
       clock_in, clock_out, status, accounts_created, rate_per_account,
-      work_report, notes, payment_status, approval_status
+      work_report, notes, payment_status, approval_status,
     } = req.body;
 
     const newClockIn = clock_in !== undefined ? clock_in : existing.clock_in;
@@ -838,54 +701,33 @@ router.put('/:id', authenticateToken, requireAdmin, async (req, res) => {
     const newPayStatus = payment_status !== undefined ? payment_status : (existing.payment_status || 'unpaid');
     const newApproval = approval_status !== undefined ? approval_status : (existing.approval_status || 'approved');
 
-    // Hitung ulang durasi jam kerja jika clock_in & clock_out ada
-    let workHours = existing.work_hours || 0;
-    if (newClockIn && newClockOut) {
-      const [inH, inM] = newClockIn.split(':').map(Number);
-      const [outH, outM] = newClockOut.split(':').map(Number);
-      let diff = (outH * 60 + outM) - (inH * 60 + inM);
-      if (diff < 0) diff += 24 * 60;
-      workHours = Math.max(0, Math.round((diff / 60) * 100) / 100);
-    }
+    const workHours = (newClockIn && newClockOut)
+      ? calcWorkHours(newClockIn, newClockOut)
+      : (existing.work_hours || 0);
 
-    dbHelper.prepare(`
-      UPDATE attendance SET
-        clock_in=?, clock_out=?, status=?, work_hours=?,
-        accounts_created=?, rate_per_account=?, daily_earnings=?,
-        work_report=?, notes=?, payment_status=?, approval_status=?
-      WHERE id=?
-    `).run(
-      newClockIn, newClockOut, newStatus, workHours,
-      newAccounts, newRate, newEarnings,
-      newReport, newNotes, newPayStatus, newApproval,
-      attId
-    );
+    const { data: updated, error: updErr } = await supabase
+      .from('attendance')
+      .update({
+        clock_in: newClockIn,
+        clock_out: newClockOut,
+        status: newStatus,
+        work_hours: workHours,
+        accounts_created: newAccounts,
+        rate_per_account: newRate,
+        daily_earnings: newEarnings,
+        work_report: newReport,
+        notes: newNotes,
+        payment_status: newPayStatus,
+        approval_status: newApproval,
+      })
+      .eq('id', attId)
+      .select()
+      .single();
 
-    if (typeof saveDatabaseAsync === 'function') {
-      await saveDatabaseAsync();
-    }
-    if (supabase) {
-      try {
-        await supabase.from('attendance').upsert({
-          user_id: existing.user_id,
-          date: existing.date,
-          clock_in: newClockIn,
-          clock_out: newClockOut,
-          status: newStatus,
-          work_hours: workHours,
-          accounts_created: newAccounts,
-          rate_per_account: newRate,
-          daily_earnings: newEarnings,
-          work_report: newReport,
-          notes: newNotes
-        }, { onConflict: 'user_id,date' });
-      } catch (e) {}
-    }
-
-    const updated = dbHelper.prepare('SELECT * FROM attendance WHERE id = ?').get(attId);
+    if (updErr) throw updErr;
     res.json({ message: 'Koreksi absensi berhasil disimpan.', attendance: updated });
   } catch (err) {
-    console.error(err);
+    console.error('Update attendance error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server saat memperbarui absensi.' });
   }
 });
@@ -898,85 +740,82 @@ router.post('/manual', authenticateToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Karyawan dan tanggal wajib diisi.' });
     }
 
-    const user = dbHelper.prepare('SELECT rate_per_account FROM users WHERE id = ?').get(user_id);
+    const [{ data: user }, { data: existing }] = await Promise.all([
+      supabase.from('users').select('rate_per_account').eq('id', user_id).maybeSingle(),
+      supabase.from('attendance').select('id').eq('user_id', user_id).eq('date', date).maybeSingle(),
+    ]);
+
     const rate = rate_per_account || (user ? user.rate_per_account : 500) || 500;
     const accounts = parseInt(accounts_created, 10) || 0;
     const earnings = accounts * rate;
+    const workHours = (clock_in && clock_out) ? calcWorkHours(clock_in, clock_out) : 0;
 
-    let workHours = 0;
-    if (clock_in && clock_out) {
-      const [inH, inM] = clock_in.split(':').map(Number);
-      const [outH, outM] = clock_out.split(':').map(Number);
-      let diff = (outH * 60 + outM) - (inH * 60 + inM);
-      if (diff < 0) diff += 24 * 60;
-      workHours = Math.max(0, Math.round((diff / 60) * 100) / 100);
-    }
+    const { error } = await supabase.from('attendance').upsert({
+      user_id,
+      date,
+      clock_in: clock_in || null,
+      clock_out: clock_out || null,
+      status,
+      work_hours: workHours,
+      accounts_created: accounts,
+      rate_per_account: rate,
+      daily_earnings: earnings,
+      work_report: work_report || null,
+      notes: notes || null,
+      approval_status: 'approved',
+      payment_status: 'unpaid',
+    }, { onConflict: 'user_id,date' });
 
-    const existing = dbHelper.prepare('SELECT id FROM attendance WHERE user_id = ? AND date = ?').get(user_id, date);
-    if (existing) {
-      dbHelper.prepare(`
-        UPDATE attendance SET
-          clock_in=?, clock_out=?, status=?, work_hours=?,
-          accounts_created=?, rate_per_account=?, daily_earnings=?,
-          work_report=?, notes=?, approval_status='approved'
-        WHERE id=?
-      `).run(clock_in || null, clock_out || null, status, workHours, accounts, rate, earnings, work_report || null, notes || null, existing.id);
-    } else {
-      dbHelper.prepare(`
-        INSERT INTO attendance (
-          user_id, date, clock_in, clock_out, status, work_hours,
-          accounts_created, rate_per_account, daily_earnings,
-          work_report, notes, approval_status, payment_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', 'unpaid')
-      `).run(user_id, date, clock_in || null, clock_out || null, status, workHours, accounts, rate, earnings, work_report || null, notes || null);
-    }
-
-    if (typeof saveDatabaseAsync === 'function') {
-      await saveDatabaseAsync();
-    }
-    if (supabase) {
-      try {
-        await supabase.from('attendance').upsert({
-          user_id: user_id,
-          date: date,
-          clock_in: clock_in || null,
-          clock_out: clock_out || null,
-          status: status,
-          work_hours: workHours,
-          accounts_created: accounts,
-          rate_per_account: rate,
-          daily_earnings: earnings,
-          work_report: work_report || null,
-          notes: notes || null
-        }, { onConflict: 'user_id,date' });
-      } catch (e) {}
-    }
-
+    if (error) throw error;
     return res.json({ message: existing ? 'Data absensi manual berhasil diperbarui.' : 'Absensi manual berhasil dicatat.' });
   } catch (err) {
-    console.error(err);
+    console.error('Manual attendance error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server saat menyimpan absensi manual.' });
   }
 });
 
 // GET /api/attendance/report (Admin Report)
-router.get('/report', authenticateToken, requireAdmin, (req, res) => {
+router.get('/report', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { start_date, end_date, department } = req.query;
-    if (!start_date || !end_date) return res.status(400).json({ error: 'start_date dan end_date wajib diisi.' });
+    if (!start_date || !end_date) {
+      return res.status(400).json({ error: 'start_date dan end_date wajib diisi.' });
+    }
 
-    let query = `
-      SELECT a.*, u.name, u.employee_id, d.name as department_name
-      FROM attendance a
-      JOIN users u ON a.user_id = u.id
-      LEFT JOIN departments d ON u.department_id = d.id
-      WHERE a.date >= ? AND a.date <= ?
-    `;
-    const params = [start_date, end_date];
-    if (department) { query += ' AND u.department_id = ?'; params.push(department); }
-    query += ' ORDER BY a.date DESC, u.name ASC';
+    const [attRes, empRes] = await Promise.all([
+      supabase
+        .from('attendance')
+        .select('*')
+        .gte('date', start_date)
+        .lte('date', end_date)
+        .order('date', { ascending: false }),
+      supabase.from('users').select('id, name, employee_id, department_id, departments(name)'),
+    ]);
 
-    const report = dbHelper.prepare(query).all(...params);
+    if (attRes.error) throw attRes.error;
+
+    const empMap = {};
+    (empRes.data || []).forEach(e => { empMap[e.id] = e; });
+
+    let report = (attRes.data || []).map(a => {
+      const e = empMap[a.user_id] || {};
+      return {
+        ...a,
+        name: e.name || 'Karyawan',
+        employee_id: e.employee_id || '-',
+        department_id: e.department_id,
+        department_name: e.departments ? e.departments.name : '-',
+      };
+    });
+
+    if (department) {
+      report = report.filter(r => String(r.department_id) === String(department));
+    }
+
+    report.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      return (a.name || '').localeCompare(b.name || '');
+    });
 
     const summary = {
       total_records: report.length,
@@ -990,7 +829,7 @@ router.get('/report', authenticateToken, requireAdmin, (req, res) => {
 
     res.json({ report, summary });
   } catch (err) {
-    console.error(err);
+    console.error('Report error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });

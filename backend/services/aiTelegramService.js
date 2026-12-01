@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { dbHelper } = require('../config/database');
+const { supabase } = require('../config/database');
 
 class AITelegramService {
   constructor() {
@@ -12,11 +12,11 @@ class AITelegramService {
   }
 
   // Load all settings as an object
-  getSettings() {
+  async getSettings() {
     try {
-      const rows = dbHelper.prepare('SELECT key, value FROM settings').all();
+      const { data } = await supabase.from('settings').select('key, value');
       const map = {};
-      rows.forEach(r => { map[r.key] = r.value; });
+      (data || []).forEach(r => { map[r.key] = r.value; });
       return map;
     } catch (e) {
       console.error('Error fetching settings:', e.message);
@@ -25,12 +25,17 @@ class AITelegramService {
   }
 
   // Helper to log bot and AI activities
-  logActivity(type, targetUserId, targetName, message, status = 'success') {
+  async logActivity(type, targetUserId, targetName, message, status = 'success') {
     try {
-      dbHelper.prepare(`
-        INSERT INTO bot_logs (type, target_user_id, target_name, message, status)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(type, targetUserId || null, targetName || null, message, status);
+      await supabase.from('bot_logs').insert({
+        platform: 'telegram',
+        action: type || 'log',
+        type,
+        target_user_id: targetUserId || null,
+        target_name: targetName || null,
+        message,
+        status,
+      });
     } catch (e) {
       console.error('Failed to log bot activity:', e.message);
     }
@@ -39,7 +44,7 @@ class AITelegramService {
   // ========== GOOGLE GEMINI AI INTEGRATION ==========
 
   async askGemini(prompt, systemInstruction = '') {
-    const settings = this.getSettings();
+    const settings = await this.getSettings();
     const apiKey = settings.gemini_api_key;
     const configuredModel = settings.gemini_model;
 

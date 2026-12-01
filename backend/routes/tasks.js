@@ -1,154 +1,252 @@
 const express = require('express');
 const router = express.Router();
-const { dbHelper } = require('../config/database');
+const { supabase } = require('../config/database');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { getWIBDate } = require('../config/timezone');
 
+const PRIORITY_ORDER = { urgent: 1, high: 2, medium: 3, low: 4 };
+
+// Helper to enrich task rows with assignee, creator, and department names
+async function enrichTasks(tasks) {
+  if (!tasks || tasks.length === 0) return [];
+  const [userRes, deptRes] = await Promise.all([
+    supabase.from('users').select('id, name, employee_id'),
+    supabase.from('departments').select('id, name'),
+  ]);
+  const userMap = {};
+  (userRes.data || []).forEach(u => { userMap[u.id] = u; });
+  const deptMap = {};
+  (deptRes.data || []).forEach(d => { deptMap[d.id] = d.name; });
+
+  return tasks.map(t => ({
+    ...t,
+    assigned_name: t.assigned_to ? (userMap[t.assigned_to]?.name || null) : null,
+    assigned_employee_id: t.assigned_to ? (userMap[t.assigned_to]?.employee_id || null) : null,
+    creator_name: t.created_by ? (userMap[t.created_by]?.name || null) : null,
+    department_name: t.department_id ? (deptMap[t.department_id] || null) : null,
+  }));
+}
+
 // GET /api/tasks
-router.get('/', authenticateToken, (req, res) => {
+router.get('/', authenticateToken, async (req, res) => {
   try {
     const { status, priority, assigned_to, department_id, search, page = 1, limit = 20 } = req.query;
-    let conditions = ['1=1'];
-    const params = [];
 
-    if (req.user.role !== 'admin') { conditions.push('t.assigned_to = ?'); params.push(req.user.id); }
-    if (status) { conditions.push('t.status = ?'); params.push(status); }
-    if (priority) { conditions.push('t.priority = ?'); params.push(priority); }
-    if (assigned_to) { conditions.push('t.assigned_to = ?'); params.push(assigned_to); }
-    if (department_id) { conditions.push('t.department_id = ?'); params.push(department_id); }
-    if (search) { conditions.push('(t.title LIKE ? OR t.description LIKE ?)'); params.push(`%${search}%`, `%${search}%`); }
+    let q = supabase.from('tasks').select('*');
+    if (req.user.role !== 'admin') q = q.eq('assigned_to', req.user.id);
+    if (status) q = q.eq('status', status);
+    if (priority) q = q.eq('priority', priority);
+    if (assigned_to) q = q.eq('assigned_to', assigned_to);
+    if (department_id) q = q.eq('department_id', department_id);
 
-    const where = conditions.join(' AND ');
-    const total = dbHelper.prepare(`SELECT COUNT(*) as total FROM tasks t WHERE ${where}`).get(...params).total;
+    const { data, error } = await q;
+    if (error) throw error;
 
-    const tasks = dbHelper.prepare(`
-      SELECT t.*, u1.name as assigned_name, u1.employee_id as assigned_employee_id,
-             u2.name as creator_name, d.name as department_name
-      FROM tasks t LEFT JOIN users u1 ON t.assigned_to = u1.id
-      LEFT JOIN users u2 ON t.created_by = u2.id LEFT JOIN departments d ON t.department_id = d.id
-      WHERE ${where} ORDER BY CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, t.deadline ASC
-      LIMIT ? OFFSET ?
-    `).all(...params, parseInt(limit), (parseInt(page) - 1) * parseInt(limit));
+    let filtered = data || [];
+    if (search) {
+      const s = search.toLowerCase();
+      filtered = filtered.filter(t =>
+        (t.title && t.title.toLowerCase().includes(s)) ||
+        (t.description && t.description.toLowerCase().includes(s))
+      );
+    }
 
-    res.json({ tasks, pagination: { page: parseInt(page), limit: parseInt(limit), total, pages: Math.ceil(total / limit) } });
+    filtered.sort((a, b) => {
+      const pa = PRIORITY_ORDER[a.priority] || 4;
+      const pb = PRIORITY_ORDER[b.priority] || 4;
+      if (pa !== pb) return pa - pb;
+      return String(a.deadline || '9999-99-99').localeCompare(String(b.deadline || '9999-99-99'));
+    });
+
+    const total = filtered.length;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const paginated = filtered.slice(offset, offset + parseInt(limit));
+    const tasks = await enrichTasks(paginated);
+
+    res.json({
+      tasks,
+      pagination: {
+        page: parseInt(page),
+        limit: parseInt(limit),
+        total,
+        pages: Math.ceil(total / parseInt(limit)),
+      },
+    });
   } catch (err) {
-    console.error(err);
+    console.error('Get tasks error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
 
 // GET /api/tasks/summary
-router.get('/summary', authenticateToken, (req, res) => {
+router.get('/summary', authenticateToken, async (req, res) => {
   try {
-    let w = '';
-    const p = [];
-    if (req.user.role !== 'admin') { w = 'WHERE assigned_to = ?'; p.push(req.user.id); }
+    let q = supabase.from('tasks').select('status, deadline');
+    if (req.user.role !== 'admin') q = q.eq('assigned_to', req.user.id);
 
-    const todo = dbHelper.prepare(`SELECT COUNT(*) as count FROM tasks ${w} ${w ? 'AND' : 'WHERE'} status = 'todo'`).get(...p).count;
-    const inProgress = dbHelper.prepare(`SELECT COUNT(*) as count FROM tasks ${w} ${w ? 'AND' : 'WHERE'} status = 'in_progress'`).get(...p).count;
-    const done = dbHelper.prepare(`SELECT COUNT(*) as count FROM tasks ${w} ${w ? 'AND' : 'WHERE'} status = 'done'`).get(...p).count;
+    const { data, error } = await q;
+    if (error) throw error;
+
     const today = getWIBDate();
-    const overdue = dbHelper.prepare(`SELECT COUNT(*) as count FROM tasks ${w} ${w ? 'AND' : 'WHERE'} deadline < ? AND status != 'done' AND status != 'cancelled'`).get(...p, today).count;
+    const list = data || [];
+    const todo = list.filter(t => t.status === 'todo').length;
+    const inProgress = list.filter(t => t.status === 'in_progress').length;
+    const done = list.filter(t => t.status === 'done').length;
+    const overdue = list.filter(t => t.deadline && t.deadline < today && t.status !== 'done' && t.status !== 'cancelled').length;
 
     res.json({ todo, in_progress: inProgress, done, overdue, total: todo + inProgress + done });
   } catch (err) {
-    console.error(err);
+    console.error('Tasks summary error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
 
 // GET /api/tasks/:id
-router.get('/:id', authenticateToken, (req, res) => {
+router.get('/:id', authenticateToken, async (req, res) => {
   try {
-    const task = dbHelper.prepare(`
-      SELECT t.*, u1.name as assigned_name, u1.employee_id as assigned_employee_id,
-             u2.name as creator_name, d.name as department_name
-      FROM tasks t LEFT JOIN users u1 ON t.assigned_to = u1.id
-      LEFT JOIN users u2 ON t.created_by = u2.id LEFT JOIN departments d ON t.department_id = d.id
-      WHERE t.id = ?
-    `).get(req.params.id);
+    const { data: task, error } = await supabase
+      .from('tasks')
+      .select('*')
+      .eq('id', req.params.id)
+      .maybeSingle();
+
+    if (error) throw error;
     if (!task) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
-    if (req.user.role !== 'admin' && task.assigned_to !== req.user.id) return res.status(403).json({ error: 'Akses ditolak.' });
-    res.json({ task });
+    if (req.user.role !== 'admin' && task.assigned_to !== req.user.id) {
+      return res.status(403).json({ error: 'Akses ditolak.' });
+    }
+
+    const [enriched] = await enrichTasks([task]);
+    res.json({ task: enriched });
   } catch (err) {
+    console.error('Get task by id error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
 
 // POST /api/tasks
-router.post('/', authenticateToken, requireAdmin, (req, res) => {
+router.post('/', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { title, description, assigned_to, department_id, priority, deadline } = req.body;
     if (!title) return res.status(400).json({ error: 'Judul tugas wajib diisi.' });
 
-    const result = dbHelper.prepare('INSERT INTO tasks (title, description, assigned_to, department_id, created_by, priority, deadline) VALUES (?,?,?,?,?,?,?)')
-      .run(title, description || null, assigned_to || null, department_id || null, req.user.id, priority || 'medium', deadline || null);
+    const { data: created, error } = await supabase
+      .from('tasks')
+      .insert({
+        title,
+        description: description || null,
+        assigned_to: assigned_to || null,
+        department_id: department_id || null,
+        created_by: req.user.id,
+        priority: priority || 'medium',
+        deadline: deadline || null,
+      })
+      .select()
+      .single();
+
+    if (error) throw error;
 
     if (assigned_to) {
-      dbHelper.prepare("INSERT INTO notifications (user_id, title, message, type) VALUES (?,?,?,'task')")
-        .run(assigned_to, 'Tugas Baru', `Anda mendapat tugas baru: ${title}`);
+      await supabase.from('notifications').insert({
+        user_id: assigned_to,
+        title: 'Tugas Baru',
+        message: `Anda mendapat tugas baru: ${title}`,
+        type: 'task',
+      });
     }
 
-    const task = dbHelper.prepare(`
-      SELECT t.*, u1.name as assigned_name, u2.name as creator_name
-      FROM tasks t LEFT JOIN users u1 ON t.assigned_to = u1.id LEFT JOIN users u2 ON t.created_by = u2.id WHERE t.id = ?
-    `).get(result.lastInsertRowid);
-
+    const [task] = await enrichTasks([created]);
     res.status(201).json({ message: 'Tugas berhasil dibuat.', task });
   } catch (err) {
-    console.error(err);
+    console.error('Create task error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
 
 // PUT /api/tasks/:id
-router.put('/:id', authenticateToken, (req, res) => {
+router.put('/:id', authenticateToken, async (req, res) => {
   try {
-    const task = dbHelper.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
+    const { data: task, error: fetchErr } = await supabase
+      .from('tasks')
+      .select('*')
+      .eq('id', req.params.id)
+      .maybeSingle();
+
+    if (fetchErr) throw fetchErr;
     if (!task) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
+
+    const nowIso = new Date().toISOString();
 
     if (req.user.role !== 'admin') {
       if (task.assigned_to !== req.user.id) return res.status(403).json({ error: 'Akses ditolak.' });
       const { status } = req.body;
       if (!status) return res.status(400).json({ error: 'Hanya status yang bisa diupdate.' });
-      const completedAt = status === 'done' ? new Date().toISOString() : null;
-      dbHelper.prepare('UPDATE tasks SET status=?, completed_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=?').run(status, completedAt, req.params.id);
+
+      const { error: updErr } = await supabase
+        .from('tasks')
+        .update({
+          status,
+          completed_at: status === 'done' ? nowIso : null,
+          updated_at: nowIso,
+        })
+        .eq('id', req.params.id);
+      if (updErr) throw updErr;
     } else {
       const { title, description, assigned_to, department_id, priority, status, deadline } = req.body;
-      const completedAt = status === 'done' ? new Date().toISOString() : null;
-      dbHelper.prepare('UPDATE tasks SET title=?, description=?, assigned_to=?, department_id=?, priority=?, status=?, deadline=?, completed_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=?')
-        .run(title || task.title, description !== undefined ? description : task.description,
-             assigned_to !== undefined ? assigned_to : task.assigned_to,
-             department_id !== undefined ? department_id : task.department_id,
-             priority || task.priority, status || task.status,
-             deadline !== undefined ? deadline : task.deadline, completedAt, req.params.id);
+      const { error: updErr } = await supabase
+        .from('tasks')
+        .update({
+          title: title || task.title,
+          description: description !== undefined ? description : task.description,
+          assigned_to: assigned_to !== undefined ? (assigned_to || null) : task.assigned_to,
+          department_id: department_id !== undefined ? (department_id || null) : task.department_id,
+          priority: priority || task.priority,
+          status: status || task.status,
+          deadline: deadline !== undefined ? deadline : task.deadline,
+          completed_at: status === 'done' ? nowIso : null,
+          updated_at: nowIso,
+        })
+        .eq('id', req.params.id);
+      if (updErr) throw updErr;
 
       if (assigned_to && assigned_to !== task.assigned_to) {
-        dbHelper.prepare("INSERT INTO notifications (user_id, title, message, type) VALUES (?,?,?,'task')")
-          .run(assigned_to, 'Tugas Baru', `Anda mendapat tugas: ${title || task.title}`);
+        await supabase.from('notifications').insert({
+          user_id: assigned_to,
+          title: 'Tugas Baru',
+          message: `Anda mendapat tugas: ${title || task.title}`,
+          type: 'task',
+        });
       }
     }
 
-    const updated = dbHelper.prepare(`
-      SELECT t.*, u1.name as assigned_name, u2.name as creator_name, d.name as department_name
-      FROM tasks t LEFT JOIN users u1 ON t.assigned_to = u1.id LEFT JOIN users u2 ON t.created_by = u2.id
-      LEFT JOIN departments d ON t.department_id = d.id WHERE t.id = ?
-    `).get(req.params.id);
+    const { data: updated } = await supabase
+      .from('tasks')
+      .select('*')
+      .eq('id', req.params.id)
+      .maybeSingle();
 
-    res.json({ message: 'Tugas berhasil diupdate.', task: updated });
+    const [enriched] = await enrichTasks([updated]);
+    res.json({ message: 'Tugas berhasil diupdate.', task: enriched });
   } catch (err) {
-    console.error(err);
+    console.error('Update task error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
 
 // DELETE /api/tasks/:id
-router.delete('/:id', authenticateToken, requireAdmin, (req, res) => {
+router.delete('/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const result = dbHelper.prepare('DELETE FROM tasks WHERE id = ?').run(req.params.id);
-    if (result.changes === 0) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
+    const { data, error } = await supabase
+      .from('tasks')
+      .delete()
+      .eq('id', req.params.id)
+      .select('id');
+
+    if (error) throw error;
+    if (!data || data.length === 0) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
     res.json({ message: 'Tugas berhasil dihapus.' });
   } catch (err) {
+    console.error('Delete task error:', err);
     res.status(500).json({ error: 'Terjadi kesalahan server.' });
   }
 });
