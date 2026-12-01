@@ -562,6 +562,20 @@
       document.getElementById('display-date').textContent = now.toLocaleDateString('id-ID', {
         weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
       });
+
+      // Reset otomatis pukul 00:00 WIB: saat ganti tanggal, refresh status agar tombol Catat Kehadiran langsung aktif
+      try {
+        const wibDateNow = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(now);
+        if (wibDateNow && todayStr && wibDateNow !== todayStr) {
+          todayStr = wibDateNow;
+          const lStart = document.getElementById('l-start');
+          const lEnd = document.getElementById('l-end');
+          if (lStart) lStart.value = wibDateNow;
+          if (lEnd) lEnd.value = wibDateNow;
+          checkToday();
+          loadHistory();
+        }
+      } catch (e) {}
     }
     setInterval(updateClock, 1000);
     updateClock();

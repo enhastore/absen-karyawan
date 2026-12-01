@@ -5,6 +5,8 @@ const path = require('path');
 const { initDatabase } = require('./config/database');
 const { seed } = require('./config/seed');
 const { supabase } = require('./config/supabase');
+const { autoCloseUnfinishedShifts } = require('./services/autoCloseService');
+const { getWIBDate } = require('./config/timezone');
 
 const fs = require('fs');
 
@@ -58,13 +60,18 @@ app.use('/api/leaves', require('./routes/leaves'));
 app.use('/api/settings', require('./routes/settings'));
 app.use('/api/ai', require('./routes/ai'));
 
-// Health check & Supabase keep-alive ping
+// Health check, Supabase keep-alive ping & midnight 00:00 WIB auto-close
 app.get('/api/health', async (req, res) => {
   let supabaseStatus = 'not_configured';
+  let autoClosed = 0;
   if (supabase) {
     try {
-      const { data, error } = await supabase.from('departments').select('id').limit(1);
+      const { error } = await supabase.from('departments').select('id').limit(1);
       supabaseStatus = error ? `error: ${error.message}` : 'active';
+      if (!error) {
+        const resClose = await autoCloseUnfinishedShifts(getWIBDate(), { force: true });
+        autoClosed = resClose.closedCount || 0;
+      }
     } catch (e) {
       supabaseStatus = `exception: ${e.message}`;
     }
@@ -72,6 +79,7 @@ app.get('/api/health', async (req, res) => {
   res.json({
     status: 'OK',
     supabase: supabaseStatus,
+    auto_closed_shifts: autoClosed,
     timestamp: new Date().toISOString()
   });
 });

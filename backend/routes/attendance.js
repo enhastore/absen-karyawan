@@ -4,23 +4,7 @@ const { supabase } = require('../config/database');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const upload = require('../middleware/upload');
 const { getWIB, getWIBDate } = require('../config/timezone');
-
-/** Returns YYYY-MM-DD for yesterday in WIB relative to a given YYYY-MM-DD date string. */
-function getPreviousDateStr(dateStr) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d - 1));
-  return dt.toISOString().split('T')[0];
-}
-
-/** Calculate hours worked between HH:MM strings, handling midnight rollover. */
-function calcWorkHours(clockIn, clockOut) {
-  if (!clockIn || !clockOut) return 0;
-  const [inH, inM] = clockIn.split(':').map(Number);
-  const [outH, outM] = clockOut.split(':').map(Number);
-  let diffMinutes = (outH * 60 + outM) - (inH * 60 + inM);
-  if (diffMinutes < 0) diffMinutes += 24 * 60;
-  return Math.max(0, Math.round((diffMinutes / 60) * 100) / 100);
-}
+const { autoCloseUnfinishedShifts, calcWorkHours } = require('../services/autoCloseService');
 
 /** Load a key-value map of settings from Supabase. */
 async function getSettingsMap() {
@@ -37,6 +21,8 @@ router.post('/clock-in', authenticateToken, upload.single('photo'), async (req, 
     const wib = getWIB();
     const today = (req.body.client_date && /^\d{4}-\d{2}-\d{2}$/.test(req.body.client_date)) ? req.body.client_date : wib.date;
     const currentTime = (req.body.client_time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.client_time)) ? req.body.client_time : wib.time;
+
+    await autoCloseUnfinishedShifts(wib.date);
 
     const [{ data: existing, error: exErr }, settings, { data: userRow }] = await Promise.all([
       supabase.from('attendance').select('*').eq('user_id', userId).eq('date', today).maybeSingle(),
@@ -92,10 +78,11 @@ router.post('/clock-out', authenticateToken, upload.single('photo'), async (req,
     const userId = req.user.id;
     const wib = getWIB();
     const today = (req.body.client_date && /^\d{4}-\d{2}-\d{2}$/.test(req.body.client_date)) ? req.body.client_date : wib.date;
-    const yesterday = getPreviousDateStr(today);
     const currentTime = (req.body.client_time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.client_time)) ? req.body.client_time : wib.time;
 
-    const [{ data: todayRow, error: tErr }, settings, { data: user }] = await Promise.all([
+    await autoCloseUnfinishedShifts(wib.date);
+
+    const [{ data: existing, error: tErr }, settings, { data: user }] = await Promise.all([
       supabase.from('attendance').select('*').eq('user_id', userId).eq('date', today).maybeSingle(),
       getSettingsMap(),
       supabase.from('users').select('name, salary_system, rate_per_account, base_salary, daily_target, target_bonus').eq('id', userId).maybeSingle(),
@@ -103,22 +90,8 @@ router.post('/clock-out', authenticateToken, upload.single('photo'), async (req,
 
     if (tErr) throw tErr;
 
-    let existing = todayRow;
-    // Allow closing an unclosed overnight shift strictly from yesterday
     if (!existing || !existing.clock_in) {
-      const { data: yesterdayRow, error: yErr } = await supabase
-        .from('attendance')
-        .select('*')
-        .eq('user_id', userId)
-        .eq('date', yesterday)
-        .is('clock_out', null)
-        .maybeSingle();
-      if (yErr) throw yErr;
-      if (yesterdayRow && yesterdayRow.clock_in) {
-        existing = yesterdayRow;
-      } else {
-        return res.status(400).json({ error: 'Anda belum mencatat jam masuk hari ini.' });
-      }
+      return res.status(400).json({ error: 'Anda belum mencatat jam masuk hari ini.' });
     }
 
     if (existing.clock_out) {
@@ -185,26 +158,16 @@ router.post('/clock-out', authenticateToken, upload.single('photo'), async (req,
 // GET /api/attendance/today
 router.get('/today', authenticateToken, async (req, res) => {
   try {
-    const today = req.query.date || getWIBDate();
-    const yesterday = getPreviousDateStr(today);
+    const realToday = getWIBDate();
+    await autoCloseUnfinishedShifts(realToday);
 
-    const [{ data: user }, { data: todayRow }, { data: adminNotes }] = await Promise.all([
+    const today = req.query.date || realToday;
+
+    const [{ data: user }, { data: activeRow }, { data: adminNotes }] = await Promise.all([
       supabase.from('users').select('name, rate_per_account, daily_target, salary_system').eq('id', req.user.id).maybeSingle(),
       supabase.from('attendance').select('*').eq('user_id', req.user.id).eq('date', today).maybeSingle(),
       supabase.from('employee_notes').select('id, note, category, author_name, created_at').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(5),
     ]);
-
-    let activeRow = todayRow;
-    if (!activeRow) {
-      const { data: yesterdayRow } = await supabase
-        .from('attendance')
-        .select('*')
-        .eq('user_id', req.user.id)
-        .eq('date', yesterday)
-        .is('clock_out', null)
-        .maybeSingle();
-      if (yesterdayRow) activeRow = yesterdayRow;
-    }
 
     const userRate = (user && user.rate_per_account) ? user.rate_per_account : 500;
     const userName = (user && user.name) ? user.name : req.user.name;
@@ -257,6 +220,7 @@ router.get('/history', authenticateToken, async (req, res) => {
 // GET /api/attendance/all (Admin)
 router.get('/all', authenticateToken, requireAdmin, async (req, res) => {
   try {
+    await autoCloseUnfinishedShifts(getWIBDate());
     const { date, department, status, search, page = 1, limit = 100 } = req.query;
 
     let q = supabase.from('attendance').select('*');
@@ -315,7 +279,10 @@ router.get('/all', authenticateToken, requireAdmin, async (req, res) => {
 // GET /api/attendance/summary (Dashboard Admin - sesuai spek Dashboard Absensi ENHA)
 router.get('/summary', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const today = req.query.date || getWIBDate();
+    const realToday = getWIBDate();
+    await autoCloseUnfinishedShifts(realToday);
+
+    const today = req.query.date || realToday;
     const currentMonth = today.substring(0, 7);
 
     const [empRes, todayAttRes, leaveRes, monthAttRes] = await Promise.all([
@@ -514,8 +481,11 @@ router.get('/summary', authenticateToken, requireAdmin, async (req, res) => {
 // GET /api/attendance/monthly-recap (Rekap Bulanan & Penggajian - Gambar 2)
 router.get('/monthly-recap', authenticateToken, requireAdmin, async (req, res) => {
   try {
+    const realToday = getWIBDate();
+    await autoCloseUnfinishedShifts(realToday);
+
     const { month, user_id, department_id } = req.query;
-    const targetMonth = month || getWIBDate().substring(0, 7);
+    const targetMonth = month || realToday.substring(0, 7);
 
     let empQ = supabase
       .from('users')
