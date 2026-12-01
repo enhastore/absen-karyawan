@@ -178,13 +178,12 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'ID Karyawan, nama, email, dan kata sandi wajib diisi.' });
     }
 
-    const { data: existingList } = await supabase
-      .from('users')
-      .select('id')
-      .or(`email.eq.${email},employee_id.eq.${employee_id}`)
-      .limit(1);
+    const [{ data: byEmail }, { data: byEmpId }] = await Promise.all([
+      supabase.from('users').select('id').eq('email', email).limit(1),
+      supabase.from('users').select('id').eq('employee_id', employee_id).limit(1),
+    ]);
 
-    if (existingList && existingList.length > 0) {
+    if ((byEmail && byEmail.length > 0) || (byEmpId && byEmpId.length > 0)) {
       return res.status(400).json({ error: 'Email atau ID Karyawan sudah terdaftar.' });
     }
 

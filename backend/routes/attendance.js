@@ -539,7 +539,8 @@ router.get('/monthly-recap', authenticateToken, requireAdmin, async (req, res) =
         .from('leave_requests')
         .select('*')
         .eq('status', 'approved')
-        .or(`start_date.like.${targetMonth}%,end_date.like.${targetMonth}%`),
+        .lte('start_date', `${targetMonth}-31`)
+        .gte('end_date', `${targetMonth}-01`),
     ]);
 
     if (empRes.error) throw empRes.error;
@@ -736,13 +737,14 @@ router.put('/:id', authenticateToken, requireAdmin, async (req, res) => {
 router.post('/manual', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { user_id, date, clock_in, clock_out, status = 'present', accounts_created = 0, rate_per_account, work_report, notes } = req.body;
-    if (!user_id || !date) {
+    const targetUserId = parseInt(user_id, 10);
+    if (!targetUserId || !date) {
       return res.status(400).json({ error: 'Karyawan dan tanggal wajib diisi.' });
     }
 
     const [{ data: user }, { data: existing }] = await Promise.all([
-      supabase.from('users').select('rate_per_account').eq('id', user_id).maybeSingle(),
-      supabase.from('attendance').select('id').eq('user_id', user_id).eq('date', date).maybeSingle(),
+      supabase.from('users').select('rate_per_account').eq('id', targetUserId).maybeSingle(),
+      supabase.from('attendance').select('id').eq('user_id', targetUserId).eq('date', date).maybeSingle(),
     ]);
 
     const rate = rate_per_account || (user ? user.rate_per_account : 500) || 500;
@@ -751,7 +753,7 @@ router.post('/manual', authenticateToken, requireAdmin, async (req, res) => {
     const workHours = (clock_in && clock_out) ? calcWorkHours(clock_in, clock_out) : 0;
 
     const { error } = await supabase.from('attendance').upsert({
-      user_id,
+      user_id: targetUserId,
       date,
       clock_in: clock_in || null,
       clock_out: clock_out || null,

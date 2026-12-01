@@ -3,23 +3,34 @@ const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const fs = require('fs');
 
-// Ensure upload directory exists
-const uploadDir = path.join(__dirname, '..', 'uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
+// On Vercel serverless, /var/task is read-only; write temporary uploads to /tmp/uploads
+const baseUploadDir = process.env.VERCEL
+  ? path.join('/tmp', 'uploads')
+  : path.join(__dirname, '..', 'uploads');
+
+try {
+  if (!fs.existsSync(baseUploadDir)) {
+    fs.mkdirSync(baseUploadDir, { recursive: true });
+  }
+} catch (e) {
+  console.warn('Upload dir init note:', e.message);
 }
 
 // Configure storage
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    const subDir = path.join(uploadDir, file.fieldname === 'avatar' ? 'avatars' : 'attendance');
-    if (!fs.existsSync(subDir)) {
-      fs.mkdirSync(subDir, { recursive: true });
+    const subDir = path.join(baseUploadDir, file.fieldname === 'avatar' ? 'avatars' : 'attendance');
+    try {
+      if (!fs.existsSync(subDir)) {
+        fs.mkdirSync(subDir, { recursive: true });
+      }
+      cb(null, subDir);
+    } catch (e) {
+      cb(null, '/tmp');
     }
-    cb(null, subDir);
   },
   filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname);
+    const ext = path.extname(file.originalname || '.jpg') || '.jpg';
     const filename = `${uuidv4()}${ext}`;
     cb(null, filename);
   },
